@@ -90,8 +90,13 @@ Examples:
         let mut start = FILE_HEADER_SIZE as u64;
         let mut offset = start;
         eprintln!("Scanning game boundaries in {input}");
+        let mut last_report = Instant::now() - Duration::from_secs(2);
         while read_game(&mut reader, &mut buffer)? {
             offset = offset.checked_add(buffer.len() as u64).ok_or_else(|| invalid("file size overflows u64"))?;
+            if progress && last_report.elapsed() >= Duration::from_secs(1) {
+                eprintln!("MATTBENCH_PREP {{\"phase\":\"Scanning Wakformat games\",\"done\":{},\"total\":{bytes}}}", offset - FILE_HEADER_SIZE as u64);
+                last_report = Instant::now();
+            }
             if offset - start >= section_size {
                 sections.push((input, start, offset - start));
                 start = offset;
