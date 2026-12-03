@@ -1,7 +1,9 @@
 use crate::cli;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use wakformat::format::{FILE_HEADER, FILE_HEADER_SIZE, invalid, read_file_header, read_game};
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -9,11 +11,21 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut inputs = Vec::new();
     let mut output = None;
     let mut overwrite = false;
+    let mut shuffle = false;
+    let mut progress = false;
+    let mut threads = 1usize;
+    let mut buffer_mb = 256usize;
+    let mut seed = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--input" | "-i" => inputs.push(args.next().ok_or("missing input")?),
             "--output" | "-o" => output = Some(args.next().ok_or("missing output")?),
             "--allow-overwrite" => overwrite = cli::flag(&mut args),
+            "--shuffle" => shuffle = cli::flag(&mut args),
+            "--progress" => progress = cli::flag(&mut args),
+            "--threads" => threads = args.next().ok_or("missing threads")?.parse()?,
+            "--buffer-mb" => buffer_mb = args.next().ok_or("missing buffer size")?.parse()?,
+            "--seed" => seed = Some(args.next().ok_or("missing seed")?.parse::<u64>()?),
             "--help" | "-h" | "help" => {
                 println!("Usage: wakformat interleave <INPUT> [MORE INPUTS ...] [OPTIONS]
 
@@ -23,6 +35,11 @@ Options:
   -i, --input <PATH>          Alternative to positional inputs; repeat as needed
   -o, --output <PATH>         Output file
       --allow-overwrite      Replace an existing output file
+      --shuffle              Shuffle games in bounded buffers before interleaving
+      --threads <N>          Parallel input workers (default: 1)
+      --buffer-mb <N>        Total shuffle buffer size in MiB (default: 256)
+      --seed <N>             Reproducible random seed
+      --progress             Emit machine-readable progress records
   -h, --help                 Show this help
 
 Examples:
@@ -39,6 +56,18 @@ Examples:
         if inputs.len() == 1 { Path::new(&inputs[0]).with_extension("interleaved.wf").to_string_lossy().into_owned() }
         else { "interleaved.wf".to_owned() }
     });
+    if threads == 0 || threads > 512 || buffer_mb == 0 || buffer_mb > 65536 {
+        return Err("invalid threads or buffer size".into());
+    }
+    let seed = seed.unwrap_or_else(|| fastrand::u64(..));
+    let mut rng = fastrand::Rng::with_seed(seed);
+    let original_inputs = inputs.clone();
+    let mut temporary = None;
+    if shuffle {
+        let (dir, shuffled) = shuffle_inputs(&inputs, &output, threads, buffer_mb, seed, progress)?;
+        temporary = Some(dir);
+        inputs = shuffled;
+    }
     let mut remaining = 0u64;
     let mut sections = Vec::new();
     let mut buffer = Vec::new();
@@ -79,11 +108,14 @@ Examples:
         streams.push((bytes, BufReader::with_capacity(1024 * 1024, file.take(bytes)), input));
     }
     let mut writer = BufWriter::with_capacity(8 * 1024 * 1024,
-        cli::output(&output, &inputs, overwrite)?);
+        cli::output(&output, &original_inputs, overwrite)?);
     writer.write_all(&FILE_HEADER)?;
     let mut games = 0u64;
+    let initial = remaining;
+    if initial == 0 { return Err("no Wakformat games remain".into()); }
+    let mut last_report = Instant::now() - Duration::from_secs(2);
     while remaining != 0 {
-        let mut choice = fastrand::u64(0..remaining);
+        let mut choice = rng.u64(0..remaining);
         let mut index = 0;
         while choice >= streams[index].0 {
             choice -= streams[index].0;
@@ -98,12 +130,83 @@ Examples:
         writer.write_all(&buffer)?;
         remaining -= size;
         games += 1;
+        if progress && last_report.elapsed() >= Duration::from_secs(1) {
+            eprintln!("MATTBENCH_PREP {{\"phase\":\"Interleaving Wakformat games\",\"done\":{},\"total\":{},\"games\":{}}}", initial - remaining, initial, games);
+            last_report = Instant::now();
+        }
         if *bytes == 0 { streams.swap_remove(index); }
     }
     writer.flush()?;
     if writer.get_ref().metadata()?.len() != expected_size {
         return Err(invalid("output size does not match input data").into());
     }
+    if progress { eprintln!("MATTBENCH_PREP {{\"phase\":\"Interleaving Wakformat games\",\"done\":{initial},\"total\":{initial},\"games\":{games}}}"); }
     eprintln!("interleaved {games} games from {} files ({} sections) into {output}", inputs.len(), sections.len());
+    drop(streams);
+    drop(temporary);
     Ok(())
+}
+
+struct TemporaryDirectory(PathBuf);
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn shuffle_inputs(inputs: &[String], output: &str, threads: usize, buffer_mb: usize, seed: u64, progress: bool) -> io::Result<(TemporaryDirectory, Vec<String>)> {
+    let parent = Path::new(output).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = loop {
+        let path = parent.join(format!(".wakformat-{}-{:016x}", std::process::id(), fastrand::u64(..)));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break TemporaryDirectory(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let workers = threads.min(inputs.len());
+    let total = inputs.iter().try_fold(0u64, |sum, path| Ok::<_, io::Error>(sum + std::fs::metadata(path)?.len()))?;
+    let bytes = AtomicU64::new(0);
+    let budget = (buffer_mb * 1024 * 1024 / workers).max(1024 * 1024);
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for index in 0..workers {
+            let lane = dir.0.join(format!("lane-{index}.wf"));
+            let bytes = &bytes;
+            handles.push(scope.spawn(move || -> io::Result<PathBuf> {
+                let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(&lane)?);
+                writer.write_all(&FILE_HEADER)?;
+                let mut rng = fastrand::Rng::with_seed(seed.wrapping_add(index as u64));
+                let mut games: Vec<Vec<u8>> = Vec::new();
+                let mut held = 0usize;
+                let mut last = Instant::now();
+                for path in inputs.iter().skip(index).step_by(workers) {
+                    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+                    read_file_header(&mut reader)?;
+                    bytes.fetch_add(FILE_HEADER_SIZE as u64, Ordering::Relaxed);
+                    let mut game = Vec::new();
+                    while read_game(&mut reader, &mut game)? {
+                        held += game.len();
+                        bytes.fetch_add(game.len() as u64, Ordering::Relaxed);
+                        games.push(std::mem::take(&mut game));
+                        if held >= budget {
+                            rng.shuffle(&mut games);
+                            for game in games.drain(..) { writer.write_all(&game)?; }
+                            held = 0;
+                        }
+                        if progress && last.elapsed() >= Duration::from_secs(2) {
+                            eprintln!("MATTBENCH_PREP {{\"phase\":\"Shuffling Wakformat games\",\"done\":{},\"total\":{total}}}", bytes.load(Ordering::Relaxed));
+                            last = Instant::now();
+                        }
+                    }
+                }
+                rng.shuffle(&mut games);
+                for game in games { writer.write_all(&game)?; }
+                writer.flush()?;
+                Ok(lane)
+            }));
+        }
+        handles.into_iter().map(|handle| handle.join().map_err(|_| io::Error::other("shuffle worker panicked"))?).collect::<io::Result<Vec<_>>>()
+    })?;
+    if progress { eprintln!("MATTBENCH_PREP {{\"phase\":\"Shuffling Wakformat games\",\"done\":{total},\"total\":{total}}}"); }
+    Ok((dir, results.into_iter().map(|path| path.to_string_lossy().into_owned()).collect()))
 }
